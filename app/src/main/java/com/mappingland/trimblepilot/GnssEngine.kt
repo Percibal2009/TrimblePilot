@@ -145,7 +145,7 @@ fun connectBluetooth(device: BluetoothDevice, scope: CoroutineScope) {
     }
 
     fun disconnect() {
-    stopNtrip()
+    ntripJob?.cancel()
     try {
         btOut?.close()
     } catch (_: Exception) {}
