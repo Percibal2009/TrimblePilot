@@ -71,26 +71,38 @@ class GnssEngine {
     var forcedUtmZone: Int = 18
 
     @SuppressLint("MissingPermission")
-    fun connectBluetooth(device: BluetoothDevice, scope: CoroutineScope) {
-        disconnect()
-        btJob = scope.launch(Dispatchers.IO) {
-            try {
-                val socket = device.createRfcommSocketToServiceRecord(SPP_UUID)
-                socket.connect()
-                btSocket = socket
-                btOut = socket.outputStream
-                _state.value = _state.value.copy(connected = true, deviceName = device.name ?: "Trimble")
+fun connectBluetooth(device: BluetoothDevice, scope: CoroutineScope) {
+    disconnect()
+    btJob = scope.launch(Dispatchers.IO) {
+        try {
+            val socket = device.createRfcommSocketToServiceRecord(SPP_UUID)
+            btSocket = socket
+            socket.connect()
+            btOut = socket.outputStream
+            _state.value = _state.value.copy(
+                connected = true,
+                deviceName = device.name ?: "Trimble",
+                fixType = "CONECTADO (ESPERANDO NMEA)"
+            )
 
-                val reader = BufferedReader(InputStreamReader(socket.inputStream, Charsets.US_ASCII))
-                while (isActive && socket.isConnected) {
-                    val line = reader.readLine() ?: break
-                    if (line.startsWith("$")) parseNmea(line.trim())
+            val reader = BufferedReader(InputStreamReader(socket.inputStream, Charsets.US_ASCII))
+            while (isActive && socket.isConnected) {
+                val rawLine = reader.readLine() ?: break
+                val dollarIdx = rawLine.indexOf('$')
+                if (dollarIdx >= 0) {
+                    parseNmea(rawLine.substring(dollarIdx).trim())
                 }
-            } catch (e: Exception) {
-                _state.value = _state.value.copy(connected = false, deviceName = "Error BT: ${e.message}")
+            }
+        } catch (e: Exception) {
+            if (isActive) {
+                _state.value = _state.value.copy(
+                    connected = false,
+                    deviceName = "Error BT: ${e.message ?: "socket cerrado"}"
+                )
             }
         }
     }
+}
 
     fun startNtrip(host: String, port: Int, mount: String, user: String, pass: String, scope: CoroutineScope) {
         ntripJob?.cancel()
@@ -132,48 +144,59 @@ class GnssEngine {
         }
     }
 
-    fun stopNtrip() {
-        ntripJob?.cancel()
-        _state.value = _state.value.copy(ntripStatus = "NTRIP Apagado")
-    }
-
     fun disconnect() {
-        stopNtrip()
-        btJob?.cancel()
-        try { btSocket?.close() } catch (_: Exception) {}
-        _state.value = GnssState()
-    }
+    stopNtrip()
+    try {
+        btOut?.close()
+    } catch (_: Exception) {}
+    btOut = null
+    try {
+        btSocket?.close()
+    } catch (_: Exception) {}
+    btSocket = null
+    btJob?.cancel()
+    btJob = null
+    _state.value = GnssState()
+}
 
-    private fun parseNmea(line: String) {
-        val star = line.indexOf('*')
-        if (star == -1) return
-        val parts = line.substring(1, star).split(",")
-        val type = parts[0]
+private fun parseNmea(line: String) {
+    val clean = if (line.startsWith("$")) line.substring(1) else line
+    val star = clean.indexOf('*')
+    val body = if (star >= 0) clean.substring(0, star) else clean
+    val parts = body.split(",")
+    val type = parts.firstOrNull()?.trim().orEmpty()
 
-        when {
-            type.endsWith("GGA") && parts.size >= 15 -> {
-                lastGgaSentence = line
-                val lat = nmeaToDeg(parts[2], parts[3]) ?: return
-                val lon = nmeaToDeg(parts[4], parts[5]) ?: return
-                val fix = parts[6].toIntOrNull() ?: 0
-                val sats = parts[7].toIntOrNull() ?: 0
-                val ortho = parts[9].toDoubleOrNull() ?: 0.0
+    when {
+        type.endsWith("GGA") && parts.size >= 8 -> {
+            lastGgaSentence = "$$body"
+            val utc = formatUtc(parts.getOrNull(1).orEmpty().trim())
+            val lat = nmeaToDeg(
+                parts.getOrNull(2).orEmpty().trim(),
+                parts.getOrNull(3).orEmpty().trim()
+            )
+            val lon = nmeaToDeg(
+                parts.getOrNull(4).orEmpty().trim(),
+                parts.getOrNull(5).orEmpty().trim()
+            )
+            val fix = parts.getOrNull(6)?.trim()?.toIntOrNull() ?: 0
+            val sats = parts.getOrNull(7)?.trim()?.toIntOrNull() ?: 0
+            val ortho = parts.getOrNull(9)?.trim()?.toDoubleOrNull() ?: 0.0
 
+            val label = when (fix) {
+                4 -> "RTK FIXED"
+                5 -> "RTK FLOAT"
+                2 -> "DGPS"
+                1 -> "AUTÓNOMO"
+                else -> "SIN SOLUCIÓN"
+            }
+
+            if (lat != null && lon != null) {
                 lastLat = lat
                 lastLon = lon
                 lastRawZ = ortho
-
                 val utm = toUtm(lat, lon, ortho - antennaHeight, forcedUtmZone)
-                val label = when (fix) {
-                    4 -> "RTK FIXED"
-                    5 -> "RTK FLOAT"
-                    2 -> "DGPS"
-                    1 -> "AUTÓNOMO"
-                    else -> "SIN SOLUCIÓN"
-                }
-
                 _state.value = _state.value.copy(
-                    utcTime = formatUtc(parts[1]),
+                    utcTime = utc,
                     fixCode = fix,
                     fixType = label,
                     satellites = sats,
@@ -182,22 +205,34 @@ class GnssEngine {
                     elevation = utm.third,
                     utmZone = "${forcedUtmZone}S"
                 )
-            }
-            type.endsWith("GST") && parts.size >= 9 -> {
-                lastSigmaLat = parts[6].toDoubleOrNull() ?: 99.9
-                lastSigmaLon = parts[7].toDoubleOrNull() ?: 99.9
-                lastSigmaAlt = parts[8].toDoubleOrNull() ?: 99.9
-                val hrms = sqrt(lastSigmaLat * lastSigmaLat + lastSigmaLon * lastSigmaLon)
-                _state.value = _state.value.copy(hrms = hrms, vrms = lastSigmaAlt)
-            }
-            type.endsWith("ZDA") && parts.size >= 5 -> {
+            } else {
                 _state.value = _state.value.copy(
-                    utcTime = formatUtc(parts[1]),
-                    utcDate = "${parts[2]}/${parts[3]}/${parts[4]}"
+                    utcTime = utc,
+                    fixCode = fix,
+                    fixType = label,
+                    satellites = sats
                 )
             }
         }
+        type.endsWith("GST") && parts.size >= 9 -> {
+            lastSigmaLat = parts.getOrNull(6)?.trim()?.toDoubleOrNull() ?: 99.9
+            lastSigmaLon = parts.getOrNull(7)?.trim()?.toDoubleOrNull() ?: 99.9
+            lastSigmaAlt = parts.getOrNull(8)?.trim()?.toDoubleOrNull() ?: 99.9
+            val hrms = sqrt(lastSigmaLat * lastSigmaLat + lastSigmaLon * lastSigmaLon)
+            _state.value = _state.value.copy(hrms = hrms, vrms = lastSigmaAlt)
+        }
+        type.endsWith("ZDA") && parts.size >= 5 -> {
+            val utc = formatUtc(parts.getOrNull(1).orEmpty().trim())
+            val day = parts.getOrNull(2).orEmpty().trim()
+            val month = parts.getOrNull(3).orEmpty().trim()
+            val year = parts.getOrNull(4).orEmpty().trim()
+            _state.value = _state.value.copy(
+                utcTime = utc,
+                utcDate = "$day/$month/$year"
+            )
+        }
     }
+}
 
     private fun nmeaToDeg(v: String, h: String): Double? {
         val raw = v.toDoubleOrNull() ?: return null
